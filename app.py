@@ -3,6 +3,7 @@
 
 import os, re, sys, time, random, shutil, requests, subprocess,ctypes
 from seleniumbase import SB
+from bot_hosting_login import login_bot_hosting, is_logged_in, cookies_for_selenium, LoginError
 
 # Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
 for _stream in (sys.stdout, sys.stderr):
@@ -690,6 +691,28 @@ def main():
     if chrome_args:
         sb_kwargs["chromium_arg"] = chrome_args
 
+    login_cookies = []
+    login_failed = False
+    try:
+        print("🚀 启动独立 Chrome 登录 bot-hosting.net...")
+        login_result = login_bot_hosting(
+            EMAIL,
+            PASSWORD,
+            proxy_server=(PROXY_SERVER if IS_PROXY else ""),
+        )
+        login_cookies = login_result.get("cookies") or []
+        print("✅ 独立 Chrome 登录完成，准备交接 Cookie")
+    except LoginError as e:
+        login_failed = True
+        print(f"❌ 独立 Chrome 登录失败: {type(e).__name__}")
+    except Exception as e:
+        login_failed = True
+        print(f"❌ 独立 Chrome 登录异常: {type(e).__name__}")
+
+    if login_failed or not login_cookies:
+        send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+        return
+
     with SB(**sb_kwargs) as sb:
         try:
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
@@ -699,58 +722,33 @@ def main():
 
         login_ok = False
 
-        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
-        if EMAIL and PASSWORD:
-            print("🚀 启动浏览器...")
-            try:
-                print(f"🌐 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
-                sb.wait_for_ready_state_complete()
-                apply_timezone(sb)
-                sb.sleep(5)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(15)  # 等待页面加载
-                print(f"📧 填写邮箱...")
-                sb.input('input[type="email"]', EMAIL)
-                sb.sleep(3)
-                print(f"🔑 填写密码...")
-                sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(6)
-
-                if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败, 打印现场诊断:")
-                        try:
-                            diag_turnstile_dom(sb)
-                        except Exception:
-                            pass
-                        try:
-                            sb.save_screenshot("turnstile_failed.png")
-                            print("📸 已保存失败截图: turnstile_failed.png")
-                        except Exception:
-                            pass
-                else:
-                    print("ℹ️ 未检测到 Turnstile")
-                sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                apply_timezone(sb)
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
-
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
-                else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
-            except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+        # 将独立 Chrome 登录得到的 cookies 注入 SeleniumBase 会话
+        try:
+            print(f"🌐 访问 {BASE_URL}/login 设置 Cookie 域")
+            sb.open(f"{BASE_URL}/login")
+            sb.wait_for_ready_state_complete()
+            selenium_cookies = cookies_for_selenium(login_cookies)
+            added = 0
+            for cookie in selenium_cookies:
+                try:
+                    sb.driver.add_cookie(cookie)
+                    added += 1
+                except Exception:
+                    pass
+            print(f"🍪 已注入 {added}/{len(selenium_cookies)} 个 Cookie")
+            sb.open(f"{BASE_URL}/dash/billings")
+            sb.wait_for_ready_state_complete()
+            apply_timezone(sb)
+            sb.sleep(3)
+            current_url = sb.get_current_url()
+            current_cookies = sb.driver.get_cookies()
+            if is_logged_in(current_url, current_cookies):
+                login_ok = True
+                print("✅ Cookie 交接成功，当前已到达账单页")
+            else:
+                print("❌ Cookie 注入后未通过登录校验")
+        except Exception as e:
+            print(f"❌ Cookie 注入/校验异常: {type(e).__name__}")
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
