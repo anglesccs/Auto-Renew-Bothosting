@@ -711,7 +711,7 @@ def main():
 
     if login_failed or not login_cookies:
         send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-        return
+        return 1
 
     with SB(**sb_kwargs) as sb:
         try:
@@ -752,7 +752,7 @@ def main():
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            return 1
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -962,6 +962,7 @@ def main():
                 )
 
         print("🏁 脚本执行完毕")
+        return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

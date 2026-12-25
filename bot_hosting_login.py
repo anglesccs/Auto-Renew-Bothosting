@@ -365,6 +365,7 @@ def _resolve_pending(page, context, turnstile_timeout: float, sleep, clicker, lo
             log("未能定位或点击 Cloudflare 复选框")
         if _read_turnstile_token(page):
             return "solved"
+    _safe_save_page_screenshot(page, "turnstile_failed.png")
     raise HumanVerificationRequired("Cloudflare 人机验证未通过（已尝试 3 轮），需要人工验证")
 
 
@@ -442,6 +443,7 @@ def perform_login(
         if state != "absent":
             break
         if time.time() >= deadline:
+            _safe_save_page_screenshot(page, "turnstile_failed.png")
             raise HumanVerificationRequired("等待 Cloudflare 组件超时，未点击 Sign in")
         sleep(min(0.5, max(0.0, deadline - time.time())))
 
@@ -452,6 +454,7 @@ def perform_login(
             return _result_from_page(page, context)
 
     if not _read_turnstile_token(page):
+        _safe_save_page_screenshot(page, "turnstile_failed.png")
         raise HumanVerificationRequired("未取得 Cloudflare token，拒绝提交登录")
 
     log("已取得 token，点击 Sign in")
@@ -583,6 +586,121 @@ def _locate_visible_turnstile_iframe(page):
     return None, reasons, saw_frame
 
 
+_TURNSTILE_DEBUG_SAVED = False
+
+
+def _safe_save_page_screenshot(page, filename: str) -> None:
+    try:
+        page.screenshot(path=filename)
+    except Exception as exc:
+        print("警告: 保存页面截图 %s 失败: %s" % (filename, exc.__class__.__name__))
+
+
+def _safe_save_desktop_screenshot(filename: str) -> None:
+    try:
+        import pyautogui
+
+        pyautogui.screenshot(filename)
+    except Exception as exc:
+        print("警告: 保存整桌面截图 %s 失败: %s" % (filename, exc.__class__.__name__))
+
+
+def _win32_cursor_pos() -> str:
+    if os.name != "nt":
+        return "n/a"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        point = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(point)):
+            return "(%d, %d)" % (int(point.x), int(point.y))
+        return "unavailable"
+    except Exception as exc:
+        return "error:%s" % exc.__class__.__name__
+
+
+def _win32_session_desktop() -> str:
+    if os.name != "nt":
+        return "n/a"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+        session_id = wintypes.DWORD(0)
+        ok = kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(session_id))
+        session_text = str(int(session_id.value)) if ok else "unknown"
+        desktop_name = "unknown"
+        try:
+            user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+            user32.GetThreadDesktop.restype = wintypes.HANDLE
+            user32.GetUserObjectInformationW.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetUserObjectInformationW.restype = wintypes.BOOL
+            hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+            if hdesk:
+                buf = ctypes.create_unicode_buffer(256)
+                needed = wintypes.DWORD(0)
+                if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                    desktop_name = buf.value or "unknown"
+        except Exception as exc:
+            desktop_name = "error:%s" % exc.__class__.__name__
+        return "SessionId=%s Desktop=%s" % (session_text, desktop_name)
+    except Exception as exc:
+        return "error:%s" % exc.__class__.__name__
+
+
+def _win32_window_at(x: int, y: int) -> str:
+    if os.name != "nt":
+        return "n/a"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Point(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes = [_Point]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        hwnd = user32.WindowFromPoint(_Point(int(x), int(y)))
+        if not hwnd:
+            return "none"
+        GA_ROOT = 2
+        root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        class_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(root, class_buf, 256)
+        length = max(0, int(user32.GetWindowTextLengthW(root)))
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(root, title_buf, length + 1)
+        title = (title_buf.value or "").strip().replace("\r", " ").replace("\n", " ")
+        if len(title) > 80:
+            title = title[:80] + "..."
+        return "class=%s title=%s" % (class_buf.value or "", title)
+    except Exception as exc:
+        return "error:%s" % exc.__class__.__name__
+
+
 def _bring_chrome_to_front(title_hint: str) -> bool:
     if os.name != "nt":
         return False
@@ -681,6 +799,7 @@ def _bring_chrome_to_front(title_hint: str) -> bool:
 
 def click_turnstile_os(page) -> bool:
     """Windows 真实鼠标点击 Cloudflare Turnstile 复选框。"""
+    global _TURNSTILE_DEBUG_SAVED
     if os.name != "nt":
         raise LoginError("Windows 真实鼠标点击仅在 Windows 可用")
     deadline = time.time() + 5.0
@@ -718,18 +837,42 @@ def click_turnstile_os(page) -> bool:
         print("计算点击坐标失败: %s" % exc.__class__.__name__)
         return False
 
+    print(
+        "Turnstile box: x=%s y=%s width=%s height=%s"
+        % (box.get("x"), box.get("y"), box.get("width"), box.get("height"))
+    )
+    print(
+        "Turnstile metrics: devicePixelRatio=%s innerWidth=%s innerHeight=%s outerWidth=%s outerHeight=%s screenX=%s screenY=%s"
+        % (
+            metrics.get("devicePixelRatio"),
+            metrics.get("innerWidth"),
+            metrics.get("innerHeight"),
+            metrics.get("outerWidth"),
+            metrics.get("outerHeight"),
+            metrics.get("screenX"),
+            metrics.get("screenY"),
+        )
+    )
+    print("Turnstile click point: (%d, %d) %s" % (click_x, click_y, _win32_session_desktop()))
+
     title = _safe_title(page)
     if not _bring_chrome_to_front(title):
         print("无法将 Chrome 窗口带到前台并确认，未执行点击")
         return False
+    if not _TURNSTILE_DEBUG_SAVED:
+        _safe_save_page_screenshot(page, "turnstile_debug.png")
+        _safe_save_desktop_screenshot("desktop_debug.png")
+        _TURNSTILE_DEBUG_SAVED = True
     try:
         import pyautogui
     except Exception as exc:
         print("未能导入 pyautogui: %s" % exc.__class__.__name__)
         return False
+    print("光标(移动前): %s" % _win32_cursor_pos())
     try:
         pyautogui.moveTo(click_x, click_y)
         time.sleep(0.5)
+        print("光标(moveTo 后): %s" % _win32_cursor_pos())
         pyautogui.mouseDown(button="left")
         try:
             time.sleep(0.15)
@@ -746,9 +889,15 @@ def click_turnstile_os(page) -> bool:
         print("真实鼠标点击失败: %s" % exc.__class__.__name__)
         return False
     print(
-        "已发送真实鼠标点击: (%d, %d) devicePixelRatio=%s"
-        % (click_x, click_y, metrics.get("devicePixelRatio"))
+        "已发送真实鼠标点击: (%d, %d) 光标(点击后): %s 命中窗口: %s"
+        % (click_x, click_y, _win32_cursor_pos(), _win32_window_at(click_x, click_y))
     )
+    try:
+        page.wait_for_timeout(1500)
+    except Exception:
+        time.sleep(1.5)
+    _safe_save_page_screenshot(page, "turnstile_after.png")
+    _safe_save_desktop_screenshot("desktop_after.png")
     return True
 
 
